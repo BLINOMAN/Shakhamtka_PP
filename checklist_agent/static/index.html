@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ТО · Помощник инженера</title><link rel="stylesheet" href="/static/style.css"></head>
+<body>
+<header><div><span class="brand">ТО<span class="dot">●</span></span><strong>Помощник инженера</strong><small>Документы → источники → ручное заполнение</small></div><a href="/docs" target="_blank">API ↗</a></header>
+<div id="mode" class="banner">Подключение…</div><div id="error" role="alert" hidden></div>
+<main>
+<aside>
+<div class="eyebrow">РАБОЧЕЕ ПРОСТРАНСТВО</div><h2>Проект</h2>
+<select id="projects" aria-label="Проект"></select><button id="newProject" class="secondary">＋ Новый проект</button>
+<form id="projectForm" hidden><label>Название<input name="name" required placeholder="ТО здания"></label><label>Здание<input name="building_label" placeholder="Адрес или обозначение"></label><label>Инженерная система<input name="engineering_system" required placeholder="Например, ГВС"></label><button>Создать</button></form>
+<p id="projectInfo" class="muted"></p>
+<div class="divider"></div><h3>Технические документы</h3>
+<label class="upload">Добавить PDF / DOCX<input type="file" id="documents" accept=".pdf,.docx" multiple></label>
+<div id="docList" class="doc-list"></div><button id="process">Обработать документы</button><p id="jobStatus" class="muted" aria-live="polite"></p>
+<div class="divider"></div><h3>Черновик чек-листа</h3><select id="checklists" aria-label="Чек-лист"></select>
+<label class="upload">Импортировать JSON<input id="checklistFile" type="file" accept=".json"></label><button id="example" class="secondary">Создать тестовый чек-лист</button>
+<button id="export" class="link">Скачать состояние JSON ↓</button>
+<details><summary>Подключение</summary><label>Ключ API приложения<input id="apiKey" type="password" autocomplete="off"></label><button id="saveKey" class="secondary">Подключить</button><p class="muted">Ключ GigaChat настраивается в .env на сервере.</p></details>
+</aside>
+<section class="workspace"><div class="titlebar"><div><div class="eyebrow">ЧЕК-ЛИСТ ТЕХНИЧЕСКОГО ОБСЛУЖИВАНИЯ</div><h1 id="title">Выберите проект</h1></div><span id="counts" class="badge"></span></div>
+<div class="table-wrap"><table><thead><tr><th>Работа / система</th><th>Нормативные параметры</th><th>Погрешность</th></tr></thead><tbody id="rows"><tr><td colspan="3" class="empty">Создайте проект, добавьте документы и черновик.</td></tr></tbody></table></div>
+<div class="work-area"><section class="assistant"><div class="eyebrow">ТЕКУЩАЯ ЯЧЕЙКА</div><h2 id="current">Выберите ячейку</h2><p id="cellContext" class="muted"></p>
+<label>Значение, введённое инженером<input id="value" placeholder="Введите значение после проверки источника" disabled></label>
+<div class="actions"><button id="saveValue" class="secondary" disabled>Сохранить</button><button id="confirm" disabled>Подтвердить →</button><button id="skip" class="link" disabled>Пропустить</button></div>
+<div id="searchStatus" class="search-status" aria-live="polite"></div><div id="history" class="history"></div>
+<form id="messageForm"><textarea id="message" rows="2" placeholder="Уточните оборудование, зону или искомый параметр…" disabled required></textarea><div class="actions"><button id="send" disabled>Уточнить поиск</button><button type="button" id="notUseful" class="secondary" disabled>Нужного значения нет</button></div></form>
+</section><section class="sources"><div class="source-heading"><h2>Источники</h2><span id="sourceCount" class="badge">0</span></div><p class="muted">Проверьте применимость сведений перед вводом. Найденные значения не заполняют чек-лист автоматически.</p><div id="sources"><div class="empty">Здесь появятся найденные документы и цитаты.</div></div><button id="more" class="secondary" hidden>Показать ещё</button></section></div>
+</section></main>
+<dialog id="viewer"><div class="viewer-bar"><strong id="viewerTitle"></strong><button id="closeViewer" class="secondary">Закрыть</button></div><iframe id="pdf" title="Первоисточник"></iframe></dialog>
+<script src="/static/app.js"></script></body></html>

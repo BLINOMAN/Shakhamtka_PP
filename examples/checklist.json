@@ -1,0 +1,18 @@
+{
+  "title": "ТЕСТОВЫЙ чек-лист ГВС",
+  "works": [
+    {
+      "external_id": "demo-001",
+      "original_work_name": "Контроль температуры ГВС",
+      "engineering_system": "ГВС",
+      "parameter_label": "Температура",
+      "equipment": null,
+      "zone": null,
+      "room": null,
+      "cells": [
+        {"column_key": "normative_parameters", "value": null, "unit": "°C"},
+        {"column_key": "tolerance", "value": null, "unit": "°C"}
+      ]
+    }
+  ]
+}
