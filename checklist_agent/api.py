@@ -9,10 +9,10 @@ from fastapi import FastAPI, Request, Query
 from fastapi.responses import JSONResponse, FileResponse
 from fastapi.staticfiles import StaticFiles
 from .config import Settings
-from .models import ProjectInput, ChecklistInput, CellEdit, MessageInput, VersionEdit
+from .models import ProjectInput, ChecklistInput, CellEdit, MessageInput, VersionEdit, ModelChoice, DocumentVisibility
 from .models import ProjectView, ChecklistView, CellView, TransitionView, RunView, SourcesView
 from .service import Service, DomainError, PREFIX
-from .extraction import tools_status
+from .extraction import tools_status, EXTRACTION_SCOPE
 from .store import uid
 
 
@@ -62,7 +62,13 @@ def create_app(settings=None, provider=None):
     def connection_status():
         return {'provider': settings.provider, 'demo': service.provider.is_demo, 'model': settings.model,
                 'credentials_configured': bool(settings.credentials), 'embeddings': settings.embeddings,
-                'ocr': settings.ocr, 'tools': {k: bool(v) for k, v in tools_status().items()}, 'max_upload_mb': settings.max_upload_mb}
+                'ocr': settings.ocr, 'extraction_scope': EXTRACTION_SCOPE,
+                'tools': {k: bool(v) for k, v in tools_status().items()}, 'max_upload_mb': settings.max_upload_mb}
+
+    @app.patch(PREFIX + '/settings/model')
+    def change_model(data: ModelChoice):
+        service.change_model(data.model)
+        return connection_status()
 
     @app.get(PREFIX + '/projects', response_model=list[ProjectView])
     def projects():
@@ -119,9 +125,30 @@ def create_app(settings=None, provider=None):
         service.require('project', pid)
         return [public_version(v) for v in service.store.list('version', pid)]
 
+    @app.patch(PREFIX + '/projects/{pid}/document-versions/{vid}/visibility')
+    def visibility(pid: str, vid: str, data: DocumentVisibility):
+        with service.lock:
+            version = service.require('version', vid, pid)
+            if any(x['status'] in ('queued', 'running') for kind in ('job', 'run') for x in service.store.list(kind, pid)):
+                raise DomainError('Дождитесь завершения обработки и поиска в проекте.')
+            version['hidden'] = data.hidden
+            service.store.put('version', version)
+            service.bump_index(pid)
+            return public_version(version)
+
     @app.patch(PREFIX + '/projects/{pid}/documents/{did}/versions/{vid}')
     def edit_version(pid: str, did: str, vid: str, data: VersionEdit):
         return public_version(service.edit_version(pid, did, vid, data.model_dump(mode='json')))
+
+    @app.post(PREFIX + '/projects/{pid}/document-versions/{vid}/cancel')
+    def cancel_document(pid: str, vid: str):
+        """Cancel a pending/queued/running document. In-flight work stops at its next checkpoint."""
+        return public_version(service.cancel_document(pid, vid))
+
+    @app.post(PREFIX + '/projects/{pid}/document-versions/{vid}/resume')
+    def resume_document(pid: str, vid: str):
+        """Return a cancelled document to pending; processing requires an explicit start."""
+        return public_version(service.resume_document(pid, vid))
 
     @app.post(PREFIX + '/projects/{pid}/processing-jobs', status_code=202)
     def start_processing(pid: str, force: bool = False):
@@ -150,8 +177,8 @@ def create_app(settings=None, provider=None):
         return {'cell_id': service.next_cell(pid, cid)}
 
     @app.post(PREFIX + '/projects/{pid}/cells/{cid}/select', status_code=202, response_model=RunView)
-    def select(pid: str, cid: str):
-        return service.select(pid, cid)
+    def select(pid: str, cid: str, refresh: bool = False):
+        return service.select(pid, cid, refresh=refresh)
 
     @app.patch(PREFIX + '/projects/{pid}/cells/{cid}', response_model=CellView)
     def edit_cell(pid: str, cid: str, data: CellEdit):
@@ -176,13 +203,49 @@ def create_app(settings=None, provider=None):
     @app.get(PREFIX + '/projects/{pid}/search-runs/{rid}/sources', response_model=SourcesView)
     def sources(pid: str, rid: str, offset: int = Query(0, ge=0), limit: int = Query(20, ge=1, le=100)):
         run = service.require('run', rid, pid)
-        if run['status'] != 'completed':
+        if run['status'] in ('queued', 'running'):
             return {'total': 0, 'items': [], 'next_offset': None}
         results = sorted([r for r in service.store.list('result', pid) if r['run_id'] == rid], key=lambda r: -r['score'])
         items = results[offset:offset+limit]
         for item in items:
             item['archived'] = not service.require('version', item['document_version_id'], pid)['is_active']
         return {'total': len(results), 'items': items, 'next_offset': offset+limit if offset+limit < len(results) else None}
+
+    @app.get(PREFIX + '/projects/{pid}/document-versions/{vid}/overview')
+    def overview(pid: str, vid: str, offset: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=200)):
+        v = service.require('version', vid, pid)
+        records = sorted([p for p in service.store.list('page',pid) if p['version_id']==vid], key=lambda p:p['pdf_page'])
+        for p in records:
+            p['url'] = f'{PREFIX}/projects/{pid}/document-versions/{vid}/content#page={p["pdf_page"]}'
+            p['description'] = p.get('sheet_title')
+        successful = sum(p['status']!='error' for p in records)
+        return dict(status=v['processing_status'], total_pages=v['page_count'], viewed=len(records), successful=successful,
+                    failed=len(records)-successful, items=records[offset:offset+limit],
+                    next_offset=offset+limit if offset+limit<len(records) else None,
+                    summary=f'Просмотрено {len(records)}, успешно {successful}, ошибок {len(records)-successful}. Обзор только по штампам; технические параметры вне штампа не анализировались.')
+
+    @app.post(PREFIX + '/projects/{pid}/document-versions/{vid}/retry-pages', status_code=202)
+    def retry_pages(pid: str, vid: str):
+        service.require('version',vid,pid)
+        return service.start_processing(pid, version_id=vid)
+
+    @app.get(PREFIX + '/projects/{pid}/cells/{cid}/page-candidates')
+    def page_candidates(pid: str, cid: str):
+        from .provider import tokens
+        cell=service.require('cell',cid,pid)
+        checklist=service.require('checklist',cell['checklist_id'],pid)
+        work=next(w for w in checklist['works'] if w['id']==cell['work_item_id'])
+        query=tokens(' '.join(str(work.get(k) or '') for k in ('original_work_name','engineering_system','equipment','parameter_label')))
+        active={v['id'] for v in service.store.list('version',pid) if v['is_active'] and not v.get('hidden')}
+        items=[]
+        for p in service.store.list('page',pid):
+            if p['version_id'] not in active or p.get('stamp_status')!='readable': continue
+            matched=query & tokens((p.get('sheet_title') or '')+' '+(p.get('document_code') or ''))
+            if matched:
+                items.append(dict(pdf_page=p['pdf_page'],sheet_title=p.get('sheet_title'),document_code=p.get('document_code'),
+                    explanation='Совпадение по названию штампа и обозначению документа',score=len(matched),
+                    url=f'{PREFIX}/projects/{pid}/document-versions/{p["version_id"]}/content#page={p["pdf_page"]}'))
+        return dict(items=sorted(items,key=lambda p:-p['score']), warning='Отсутствие кандидатов не означает отсутствия параметра в документе.')
 
     @app.get(PREFIX + '/projects/{pid}/history')
     def history(pid: str, cell_id: str | None = None, work_item_id: str | None = None):

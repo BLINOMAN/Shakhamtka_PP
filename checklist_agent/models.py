@@ -7,6 +7,14 @@ class Strict(BaseModel):
     model_config = ConfigDict(extra='forbid', str_strip_whitespace=True)
 
 
+class ModelChoice(Strict):
+    model: str = Field(max_length=128, pattern=r'^GigaChat(?:[-A-Za-z0-9_.:]+)?$')
+
+
+class DocumentVisibility(Strict):
+    hidden: bool
+
+
 class ProjectInput(Strict):
     name: str = Field(min_length=1, max_length=200)
     building_label: str = Field(default='', max_length=500)
@@ -142,6 +150,7 @@ class TransitionView(Public):
 
 
 class RunView(Public):
+    cached: bool = False
     id: str
     project_id: str
     cell_id: str
@@ -184,3 +193,14 @@ class SourcesView(Public):
     total: int
     items: list[SourceView]
     next_offset: int | None
+
+
+class Stamp(Strict):
+    sheet_number: str | None = None
+    document_code: str | None = None
+    sheet_title: str | None = None
+    object_name: str | None = None
+    stage: str | None = None
+    stamp_revision: str | None = None
+    stamp_date: str | None = None
+    stamp_status: Literal['readable','uncertain','not_found','failed']

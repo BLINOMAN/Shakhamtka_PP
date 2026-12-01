@@ -8,6 +8,18 @@ from pathlib import Path
 import pdfplumber
 import pypdfium2 as pdfium
 import pytesseract
+from .cancellation import ProcessingCancelled
+
+EXTRACTION_SCOPE = 'bottom-right-quarter-v1'
+STAMP_WIDTH = float(os.getenv('AGENT_STAMP_WIDTH', '0.5'))
+STAMP_HEIGHT = float(os.getenv('AGENT_STAMP_HEIGHT', '0.5'))
+if not 0 < STAMP_WIDTH <= 1 or not 0 < STAMP_HEIGHT <= 1:
+    raise ValueError('Invalid stamp proportions')
+
+
+def stamp_box(page):
+    x0, top, x1, bottom = page.bbox
+    return (x1 - (x1-x0)*STAMP_WIDTH, bottom - (bottom-top)*STAMP_HEIGHT, x1, bottom)
 
 
 class ExtractionError(RuntimeError):
@@ -77,7 +89,7 @@ def chunks(text, maximum=2200):
         yield body.strip()
 
 
-def ocr_tiles(path, index):
+def ocr_tiles(path, index, check_cancel=lambda: None):
     executable = tools_status()['tesseract']
     if not executable:
         raise ExtractionError('Для сканов/смешанных страниц требуется Tesseract (rus+eng). Укажите TESSERACT_BIN.')
@@ -91,8 +103,12 @@ def ocr_tiles(path, index):
         page = pdf[index]
         try:
             width, height = page.get_size()
-            for top in range(0, int(height) + 1, 660):
-                for left in range(0, int(width) + 1, 660):
+            # Crop in displayed-page coordinates, including /Rotate.
+            for dy in range(0, int(height*STAMP_HEIGHT) + 1, 660):
+                top = height*(1-STAMP_HEIGHT) + dy
+                for dx in range(0, int(width*STAMP_WIDTH) + 1, 660):
+                    check_cancel()
+                    left = width*(1-STAMP_WIDTH) + dx
                     if top >= height or left >= width:
                         continue
                     right, bottom = min(left + 720, width), min(top + 720, height)
@@ -101,6 +117,7 @@ def ocr_tiles(path, index):
                         image = bitmap.to_pil()
                         try:
                             text = pytesseract.image_to_string(image, lang='rus+eng', timeout=120)
+                            check_cancel()
                         finally:
                             image.close()
                     finally:
@@ -111,35 +128,49 @@ def ocr_tiles(path, index):
             page.close()
 
 
-def pages(path, start_page=1, use_ocr=True):
+def pages(path, start_page=1, use_ocr=True, check_cancel=lambda: None):
     with pdfplumber.open(path) as pdf:
         total = len(pdf.pages)
         for number in range(start_page, total + 1):
+            check_cancel()
             page = pdf.pages[number - 1]
             warnings, parts = [], []
             try:
-                text = page.extract_text(layout=True) or ''
+                bbox = stamp_box(page)
+                region = page.crop(bbox)
+                text = region.extract_text(layout=True,
+                    char_dir='rtl' if page.rotation == 180 else 'ltr', char_dir_render='ltr',
+                    char_dir_rotated='btt' if page.rotation == 270 else 'ttb') or ''
                 if text.strip():
-                    parts.extend({'text': t, 'extraction_method': 'text', 'bbox': None} for t in chunks(text))
-                for index, table in enumerate(page.extract_tables()):
+                    parts.extend({'text': t, 'extraction_method': 'text', 'bbox': list(bbox), 'page_size': [page.width,page.height], 'rotation': page.rotation, 'words': region.extract_words(), 'extraction_scope': EXTRACTION_SCOPE} for t in chunks(text))
+                check_cancel()
+                for index, table in enumerate(region.extract_tables()):
                     lines = [' | '.join(str(c or '') for c in row) for row in table]
                     if lines:
-                        parts.extend({'text': t, 'extraction_method': 'table', 'table_label': f'Таблица на странице {number}, №{index+1}', 'bbox': None}
+                        parts.extend({'text': t, 'extraction_method': 'table', 'table_label': f'Таблица в штампе на странице {number}, №{index+1}', 'bbox': list(bbox), 'page_size': [page.width,page.height], 'rotation': page.rotation, 'words': region.extract_words(), 'extraction_scope': EXTRACTION_SCOPE}
                                      for t in chunks('\n'.join(lines)))
-                needs_ocr = not text.strip() or bool(page.images)
+                needs_ocr = not text.strip() or bool(region.images)
                 if needs_ocr:
                     if use_ocr:
                         try:
-                            for ocr_text, bbox in ocr_tiles(path, number - 1):
-                                parts.extend({'text': t, 'extraction_method': 'ocr', 'bbox': bbox} for t in chunks(ocr_text))
+                            for ocr_text, ocr_bbox in ocr_tiles(path, number - 1, check_cancel):
+                                parts.extend({'text': t, 'extraction_method': 'ocr', 'bbox': ocr_bbox, 'extraction_scope': EXTRACTION_SCOPE} for t in chunks(ocr_text))
+                        except ProcessingCancelled:
+                            raise
                         except Exception as exc:
                             warnings.append(str(exc) if isinstance(exc, ExtractionError) else 'Ошибка OCR страницы; проверьте Tesseract и языки rus+eng.')
                     else:
                         warnings.append('OCR отключён: графические текстовые области не обработаны.')
                 if not parts:
-                    warnings.append('Текст страницы не извлечён.')
+                    warnings.append('В правой нижней четверти страницы текст не найден. Другие области не анализировались.')
+            except ProcessingCancelled:
+                raise
+            except Exception:
+                parts = []
+                warnings.append('Ошибка извлечения страницы')
             finally:
                 page.close()
             # Deduplicate exact blocks on the same page, preserve distinct OCR regions.
             unique = {p['text']: p for p in parts}
+            check_cancel()
             yield number, total, list(unique.values()), warnings

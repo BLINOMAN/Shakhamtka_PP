@@ -20,9 +20,9 @@ def test_scanned_and_mixed_pages(tmp_path):
     except OSError:font=ImageFont.load_default(size=46)
     draw.text((20,60),'GVS temperature 60 C',font=font,fill='black')
     path=tmp_path/'scan.pdf';doc=canvas.Canvas(str(path))
-    doc.drawImage(ImageReader(image),30,600,width=500,height=100);doc.showPage()
-    doc.drawString(30,750,'Mixed page title')
-    doc.drawImage(ImageReader(image),30,600,width=500,height=100);doc.save()
+    doc.drawImage(ImageReader(image),310,100,width=270,height=54);doc.showPage()
+    doc.drawString(320,200,'Mixed stamp title')
+    doc.drawImage(ImageReader(image),310,100,width=270,height=54);doc.save()
     results=list(pages(path))
     assert len(results)==2
     for page,total,parts,warnings in results:
@@ -41,7 +41,11 @@ def test_docx_stable_pdf(tmp_path):
         z.writestr('word/document.xml','''<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>GVS temperature 60 C</w:t></w:r></w:p><w:sectPr/></w:body></w:document>''')
     pdf=convert_docx(path,tmp_path/'rendered')
     results=list(pages(pdf,use_ocr=False))
-    assert results[0][0]==1 and any('60' in p['text'] for p in results[0][2])
+    assert results[0][0]==1
+    # A DOCX paragraph at the top of the rendered page must not enter the stamp index.
+    assert not any('60' in p['text'] for p in results[0][2])
+    from pypdf import PdfReader
+    assert '60' in PdfReader(pdf).pages[0].extract_text()
 
 
 def test_gigachat_auth_and_structure_without_network(tmp_path):

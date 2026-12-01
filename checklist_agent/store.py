@@ -69,11 +69,17 @@ class Store:
                 rows = db.execute('SELECT payload FROM entities WHERE kind=? AND project_id=? ORDER BY rowid', (kind, project_id)).fetchall()
         return [json.loads(row[0]) for row in rows]
 
-    def page_fragments(self, project_id, version_id, page, fragments):
+    def page_fragments(self, project_id, version_id, page, fragments, overview=None):
         with self.lock, self.connection() as db:
             db.execute('DELETE FROM fragments WHERE project_id=? AND version_id=? AND page=?', (project_id, version_id, page))
+            if overview is not None:
+                db.execute('INSERT OR REPLACE INTO entities VALUES(?,?,?,?)', (overview['id'], 'page', project_id, json.dumps(overview, ensure_ascii=False)))
             db.executemany('INSERT INTO fragments VALUES(?,?,?,?,?)', [
                 (f['id'], project_id, version_id, page, json.dumps(f, ensure_ascii=False)) for f in fragments])
+
+    def clear_fragments(self, project_id, version_id):
+        with self.lock, self.connection() as db:
+            db.execute('DELETE FROM fragments WHERE project_id=? AND version_id=?', (project_id, version_id))
 
     def fragments(self, project_id, version_ids):
         # Stream one version at a time; do not load a whole project into memory.

@@ -1,0 +1,18 @@
+[
+  [
+    "entities",
+    "CREATE TABLE entities (\n                id TEXT PRIMARY KEY, kind TEXT NOT NULL, project_id TEXT NOT NULL,\n                payload TEXT NOT NULL)"
+  ],
+  [
+    "entity_scope",
+    "CREATE INDEX entity_scope ON entities(kind, project_id)"
+  ],
+  [
+    "fragments",
+    "CREATE TABLE fragments (\n                id TEXT PRIMARY KEY, project_id TEXT NOT NULL, version_id TEXT NOT NULL,\n                page INTEGER NOT NULL, payload TEXT NOT NULL)"
+  ],
+  [
+    "fragment_scope",
+    "CREATE INDEX fragment_scope ON fragments(project_id,version_id,page)"
+  ]
+]

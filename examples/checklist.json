@@ -1,17 +1,67 @@
 {
-  "title": "ТЕСТОВЫЙ чек-лист ГВС",
+  "title": "ДЕМО: ГВС · синтетические данные",
   "works": [
     {
       "external_id": "demo-001",
-      "original_work_name": "Контроль температуры ГВС",
+      "original_work_name": "Контроль: Температура",
       "engineering_system": "ГВС",
       "parameter_label": "Температура",
-      "equipment": null,
-      "zone": null,
-      "room": null,
+      "equipment": "Тестовая установка №1",
+      "zone": "Учебная зона",
+      "room": "Д-101",
       "cells": [
-        {"column_key": "normative_parameters", "value": null, "unit": "°C"},
-        {"column_key": "tolerance", "value": null, "unit": "°C"}
+        {
+          "column_key": "normative_parameters",
+          "value": null,
+          "unit": "°C"
+        },
+        {
+          "column_key": "tolerance",
+          "value": null,
+          "unit": "°C"
+        }
+      ]
+    },
+    {
+      "external_id": "demo-002",
+      "original_work_name": "Контроль: Давление",
+      "engineering_system": "ГВС",
+      "parameter_label": "Давление",
+      "equipment": "Тестовая установка №1",
+      "zone": "Учебная зона",
+      "room": "Д-101",
+      "cells": [
+        {
+          "column_key": "normative_parameters",
+          "value": null,
+          "unit": "МПа"
+        },
+        {
+          "column_key": "tolerance",
+          "value": null,
+          "unit": "МПа"
+        }
+      ]
+    },
+    {
+      "external_id": "demo-003",
+      "original_work_name": "Контроль: Расход",
+      "engineering_system": "ГВС",
+      "parameter_label": "Расход",
+      "equipment": "Тестовая установка №1",
+      "zone": "Учебная зона",
+      "room": "Д-101",
+      "cells": [
+        {
+          "column_key": "normative_parameters",
+          "value": null,
+          "unit": "м³/ч"
+        },
+        {
+          "column_key": "tolerance",
+          "value": null,
+          "unit": "м³/ч"
+        }
       ]
     }
   ]

@@ -6,8 +6,9 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from .store import Store, uid, now
-from .provider import DemoProvider, GigaChatProvider, ProviderError, tokens
-from .extraction import pages, convert_docx, ExtractionError
+from .provider import DemoProvider, GigaChatProvider, ProviderError, tokens, analyze_stamp
+from .extraction import pages, convert_docx, ExtractionError, EXTRACTION_SCOPE, STAMP_WIDTH, STAMP_HEIGHT
+from .cancellation import ProcessingCancelled
 
 PREFIX = '/v1/checklist-agent'
 
@@ -31,6 +32,9 @@ class Service:
         settings.data_dir.mkdir(parents=True, exist_ok=True)
         (settings.data_dir / 'files').mkdir(exist_ok=True)
         self.store = Store(settings.data_dir / 'agent.sqlite3')
+        saved_model = self.store.get('setting', 'generation-model')
+        if saved_model:
+            settings.model = saved_model['model']
         if settings.provider not in ('demo', 'gigachat'):
             raise ValueError('AGENT_PROVIDER must be demo or gigachat')
         self.provider = provider or (DemoProvider() if settings.provider == 'demo' else GigaChatProvider(settings))
@@ -42,6 +46,33 @@ class Service:
                 if item['status'] in ('queued', 'running'):
                     item.update(status='interrupted', error='Приложение перезапущено. Повторите операцию.', updated_at=now())
                     self.store.put(kind, item)
+        affected = set()
+        for version in self.store.list('version'):
+            if version.get('cancel_requested'):
+                version.update(processing_status='cancelled', processing_error=None)
+            elif version.get('extraction_scope') != EXTRACTION_SCOPE:
+                version.update(processing_status='pending', completed_page=0, warnings=[],
+                               processing_error='Нужна повторная обработка: теперь анализируется только правая нижняя четверть.',
+                               extraction_scope=EXTRACTION_SCOPE, fingerprint=None)
+                self.store.clear_fragments(version['project_id'], version['id'])
+            elif version['processing_status'] in ('processing', 'queued', 'cancelling'):
+                version.update(processing_status='interrupted', processing_error='Обработка прервана перезапуском.')
+            else:
+                continue
+            self.store.put('version', version)
+            affected.add(version['project_id'])
+        for project_id in affected:
+            self.bump_index(project_id)
+
+    def change_model(self, model):
+        with self.lock:
+            if model == self.s.model:
+                return
+            if any(item['status'] in ('queued', 'running')
+                   for kind in ('job', 'run') for item in self.store.list(kind)):
+                raise DomainError('Дождитесь завершения обработки документов и поиска перед сменой модели.')
+            self.store.put('setting', dict(id='generation-model', model=model, updated_at=now()))
+            self.s.model = model
 
     def close(self):
         self.pool.shutdown(wait=True, cancel_futures=False)
@@ -100,7 +131,7 @@ class Service:
     def edit_cell(self, pid, cid, value):
         with self.lock:
             cell = self.require('cell', cid, pid)
-            cell.update(value=value, status='in_progress', confirmed_at=None, revision=cell['revision']+1)
+            cell.update(value=value, status='in_progress', confirmed_at=None)
             return self.store.put('cell', cell)
 
     def transition(self, pid, cid, action):
@@ -139,7 +170,8 @@ class Service:
                      document_family_id=doc['document_family_id'], sha256=checksum, storage_path=str(path),
                      revision_date=None, revision_date_source=None, revision_label=None, is_active=True,
                      processing_status='pending', processing_error=None, completed_page=0, page_count=0,
-                     warnings=[], view_path=str(path) if extension == '.pdf' else None, created_at=now())
+                     warnings=[], view_path=str(path) if extension == '.pdf' else None, created_at=now(),
+                     extraction_scope=EXTRACTION_SCOPE, cancel_requested=False)
             self.store.put('version', v)
             self.bump_index(pid)
             return v
@@ -163,70 +195,176 @@ class Service:
             self.bump_index(pid)
             return self.require('version', vid, pid)
 
-    def start_processing(self, pid, force=False):
+    def start_processing(self, pid, force=False, version_id=None):
         self.require('project', pid)
         with self.lock:
             if any(j['status'] in ('queued', 'running') for j in self.store.list('job', pid)):
                 raise DomainError('Обработка проекта уже выполняется.')
-            versions = [v for v in self.store.list('version', pid) if v['is_active']]
+            versions = [v for v in self.store.list('version', pid) if v['is_active'] and not v.get('hidden') and not v.get('cancel_requested') and v['processing_status'] != 'cancelled']
+            if version_id is not None:
+                versions = [v for v in versions if v['id']==version_id]
             if not versions:
-                raise DomainError('Загрузите технические документы.')
-            job = dict(id=uid(), project_id=pid, status='queued', error=None, documents=[], created_at=now(), updated_at=now())
+                raise DomainError('Нет документов для обработки. Загрузите файл или верните отменённый документ в очередь.')
+            job = dict(id=uid(), project_id=pid, status='queued', error=None, documents=[], version_ids=[v['id'] for v in versions], created_at=now(), updated_at=now())
             self.store.put('job', job)
+            for version in versions:
+                if force or version.get('fingerprint') != self.processing_fingerprint() or version['processing_status'] != 'completed':
+                    version['previous_processing_status'] = version['processing_status']
+                    version['processing_status'] = 'queued'
+                    self.store.put('version', version)
             self.pool.submit(self.process, job['id'], force)
             return job
+
+    def processing_fingerprint(self):
+        return hashlib.sha256(json.dumps([self.s.provider, self.s.model, self.s.ocr, self.s.embeddings,
+                                         self.s.embedding_model, EXTRACTION_SCOPE, str(STAMP_WIDTH), str(STAMP_HEIGHT), 'overview-v1']).encode()).hexdigest()
+
+    def cancel_document(self, pid, vid):
+        with self.lock:
+            v = self.require('version', vid, pid)
+            if v['processing_status'] in ('cancelled', 'cancelling'):
+                return v
+            if v['processing_status'] not in ('pending', 'queued', 'processing', 'interrupted'):
+                raise DomainError('Документ сейчас не обрабатывается и не ожидает обработки.')
+            v['cancel_requested'] = True
+            v['processing_status'] = 'cancelling' if v['processing_status'] == 'processing' else 'cancelled'
+            v['processing_error'] = None
+            self.store.put('version', v)
+            if v['processing_status'] == 'cancelled':
+                self.store.clear_fragments(pid, vid)
+            self.bump_index(pid)
+            return v
+
+    def resume_document(self, pid, vid):
+        with self.lock:
+            v = self.require('version', vid, pid)
+            if v['processing_status'] != 'cancelled':
+                raise DomainError('Вернуть в очередь можно только отменённый документ.')
+            if any(j['status'] in ('queued', 'running') and vid in j.get('version_ids', []) for j in self.store.list('job', pid)):
+                raise DomainError('Дождитесь завершения текущего задания, затем верните документ в очередь.')
+            v.update(cancel_requested=False, processing_status='pending', completed_page=0, fingerprint=None, warnings=[])
+            self.store.put('version', v)
+            return v
 
     def process(self, job_id, force):
         job = self.require('job', job_id)
         pid = job['project_id']
         job.update(status='running', updated_at=now())
         self.store.put('job', job)
-        fingerprint = hashlib.sha256(json.dumps([self.s.provider, self.s.model, self.s.ocr, self.s.embeddings, self.s.embedding_model, 'pipeline-v1']).encode()).hexdigest()
+        fingerprint = self.processing_fingerprint()
         try:
-            for initial in self.store.list('version', pid):
-                if not initial['is_active']:
+            for vid in job['version_ids']:
+                v = self.require('version', vid, pid)
+                if not v['is_active']:
                     continue
-                v = initial
+                if v.get('cancel_requested'):
+                    job['documents'].append({'version_id': vid, 'status': 'cancelled', 'error': None})
+                    self.store.put('job', job)
+                    continue
                 if not force and v.get('fingerprint') == fingerprint and v['processing_status'] == 'completed':
                     job['documents'].append({'version_id': v['id'], 'status': 'unchanged'})
                     self.store.put('job', job)
                     continue
                 try:
+                    def check_cancel():
+                        if self.require('version', vid, pid).get('cancel_requested'):
+                            raise ProcessingCancelled()
+                    self.provider.cancel_check = check_cancel
+                    check_cancel()
                     source = Path(v['storage_path'])
                     if source.suffix.lower() == '.docx' and not v['view_path']:
                         v['view_path'] = str(convert_docx(source, self.s.data_dir / 'rendered' / v['id']))
-                    restart = force or v.get('fingerprint') != fingerprint or v['processing_status'] == 'partial'
+                    restart = force or v.get('fingerprint') != fingerprint
                     if restart:
                         v.update(completed_page=0, warnings=[])
-                    v.update(processing_status='processing', processing_error=None, fingerprint=fingerprint)
-                    self.store.put('version', v)
-                    for page, total, parts, warnings in pages(Path(v['view_path']), v['completed_page'] + 1, self.s.ocr):
+                        self.store.clear_fragments(pid, vid)
+                        with self.store.connection() as db:
+                            db.execute("DELETE FROM entities WHERE kind='page' AND project_id=? AND json_extract(payload,'$.version_id')=?", (pid,vid))
+                    with self.lock:
+                        check_cancel()
+                        v.update(processing_status='processing', processing_error=None, fingerprint=fingerprint, extraction_scope=EXTRACTION_SCOPE)
+                        self.store.put('version', v)
+                    for page, total, parts, warnings in pages(Path(v['view_path']), 1, self.s.ocr, check_cancel):
+                        check_cancel()
+                        prior = self.store.get('page', f'{vid}:{page}')
+                        if not restart and prior and prior['status'] != 'error':
+                            continue
                         fragments = []
+                        from .models import Stamp
+                        stamp = Stamp(stamp_status='failed').model_dump()
+                        stage = 'GigaChat'
+                        page_error = None
+                        try:
+                            stamp = analyze_stamp(self.provider, '\n'.join(p['text'] for p in parts))
+                        except ProviderError:
+                            warnings.append('Ошибка GigaChat: штамп не определён')
+                            page_error = 'Некорректный результат анализа штампа'
                         for part in parts:
-                            metadata = self.provider.metadata(part['text'])
-                            vector = self.provider.embed([part['text']])[0]
+                            from .diagnostics import log
+                            self.provider.diagnostic_context = f'job={job_id} document={vid} page={page}'
+                            check_cancel()
+                            try:
+                                metadata = self.provider.metadata(part['text'])
+                            except ProviderError:
+                                metadata = {}
+                                warnings.append('Метаданные не определены')
+                            check_cancel()
+                            try:
+                                vector = self.provider.embed([part['text']])[0]
+                            except ProviderError:
+                                vector = None
+                                warnings.append('Эмбеддинг не определён')
+                            check_cancel()
                             fragments.append(dict(part, **{k: val for k, val in metadata.items() if k not in part},
                                 id=uid(), project_id=pid, document_version_id=v['id'], pdf_page=page,
                                 embedding=vector, embedding_model=self.s.embedding_model if vector else None))
-                        self.store.page_fragments(pid, v['id'], page, fragments)
                         # Refresh revision metadata in case it changed during extraction.
                         with self.lock:
+                            check_cancel()
+                            if not parts and any('Ошибка' in w or 'OCR' in w for w in warnings):
+                                page_error = 'Не удалось прочитать область штампа'
+                                stage = 'извлечение/OCR'
+                            overview = dict(id=f'{vid}:{page}', project_id=pid, version_id=vid, pdf_page=page,
+                                **stamp, status='error' if page_error else ('warning' if warnings or stamp['stamp_status'] != 'readable' else 'success'),
+                                error=page_error, error_stage=stage if page_error else None, warnings=list(warnings),
+                                evidence=[dict(bbox=p.get('bbox'), page_size=p.get('page_size'), rotation=p.get('rotation'), words=p.get('words',[]), lines=p['text'].splitlines(), method=p['extraction_method']) for p in parts])
+                            if page_error:
+                                from .diagnostics import log
+                                log.warning('job=%s document=%s page=%s stage=%s reason=%s', job_id, vid, page, stage, page_error)
+                                fragments = []
+                            try:
+                                self.store.page_fragments(pid, v['id'], page, fragments, overview)
+                            except Exception:
+                                overview.update(status='error', error_stage='сохранение', error='Ошибка сохранения страницы')
+                                self.store.page_fragments(pid, v['id'], page, [], overview)
                             current = self.require('version', v['id'], pid)
                             v.update(document_family_id=current['document_family_id'], revision_date=current['revision_date'],
                                      revision_date_source=current['revision_date_source'], revision_label=current['revision_label'], is_active=current['is_active'])
                             v.update(completed_page=page, page_count=total)
+                            v['warnings'] = [w for w in v['warnings'] if w['page'] != page]
                             v['warnings'].extend({'page': page, 'message': w} for w in warnings)
                             self.store.put('version', v)
-                    v['processing_status'] = 'partial' if v['warnings'] else 'completed'
+                    page_records = [p for p in self.store.list('page', pid) if p['version_id'] == vid]
+                    v['processing_status'] = 'partial' if v['warnings'] or any(p['status']=='error' for p in page_records) else 'completed'
+                except ProcessingCancelled:
+                    v.update(processing_status='cancelled', processing_error=None, cancel_requested=True)
                 except Exception as exc:
                     v['processing_status'] = 'failed'
                     v['processing_error'] = str(exc) if isinstance(exc, (ProviderError, ExtractionError)) else 'Ошибка чтения документа. Проверьте формат и доступность файла.'
-                self.store.put('version', v)
+                finally:
+                    self.provider.cancel_check = lambda: None
+                with self.lock:
+                    current = self.require('version', vid, pid)
+                    if current.get('cancel_requested'):
+                        v.update(processing_status='cancelled', processing_error=None, cancel_requested=True)
+                        self.store.clear_fragments(pid, vid)
+                    self.store.put('version', v)
                 self.bump_index(pid)
                 job['documents'].append({'version_id': v['id'], 'status': v['processing_status'], 'error': v['processing_error']})
                 job['updated_at'] = now()
                 self.store.put('job', job)
-            job['status'] = 'completed_with_errors' if any(d['status'] in ('failed', 'partial') for d in job['documents']) else 'completed'
+            states = [d['status'] for d in job['documents']]
+            job['status'] = 'cancelled' if states and all(s == 'cancelled' for s in states) else ('completed_with_errors' if any(s in ('failed', 'partial', 'cancelled') for s in states) else 'completed')
         except Exception:
             job.update(status='failed', error='Внутренняя ошибка обработки. Повторите операцию.')
         finally:
@@ -234,12 +372,12 @@ class Service:
             self.store.put('job', job)
 
     def coverage(self, pid):
-        versions = [v for v in self.store.list('version', pid) if v['is_active']]
-        available = [v for v in versions if v['processing_status'] in ('completed', 'partial')]
+        versions = [v for v in self.store.list('version', pid) if v['is_active'] and not v.get('hidden')]
+        available = [v for v in versions if v['processing_status'] in ('completed', 'partial') and v.get('extraction_scope') == EXTRACTION_SCOPE and not v.get('cancel_requested')]
         return available, {'documents_total': len(versions), 'documents_available': len(available),
                            'partial': not versions or any(v['processing_status'] != 'completed' for v in versions)}
 
-    def select(self, pid, cid, repeat=False):
+    def select(self, pid, cid, repeat=False, refresh=False):
         with self.lock:
             cell = self.require('cell', cid, pid)
             project = self.require('project', pid)
@@ -249,8 +387,9 @@ class Service:
             runs = [r for r in self.store.list('run', pid) if r['cell_id'] == cid]
             if not repeat:
                 for r in reversed(runs):
-                    if r.get('provider_signature') == self.provider_signature() and r['request_revision'] == cell['revision'] and r['index_version'] == project['index_version'] and r['status'] in ('queued', 'running', 'completed'):
-                        return r
+                    if r.get('provider_signature') == self.provider_signature() and r['request_revision'] == cell['revision'] and r['index_version'] == project['index_version']:
+                        if not refresh or r['status'] in ('queued', 'running'):
+                            return dict(r, cached=r['status'] not in ('queued', 'running'))
             if cell['status'] != 'confirmed':
                 cell['status'] = 'in_progress'
                 self.store.put('cell', cell)
@@ -258,6 +397,7 @@ class Service:
             if repeat:
                 for r in runs:
                     rejected.update(r.get('rejected_fragment_ids', []))
+                    rejected.update(r.get('checked_fragment_ids', []))
                     rejected.update(s['fragment_id'] for s in self.store.list('result', pid) if s['run_id'] == r['id'])
             elif runs:
                 rejected.update(runs[-1].get('rejected_fragment_ids', []))
@@ -270,7 +410,7 @@ class Service:
             return run
 
     def provider_signature(self):
-        return '|'.join([self.s.provider, self.s.model, str(self.s.embeddings), self.s.embedding_model, str(self.provider.is_demo)])
+        return '|'.join([self.s.provider, self.s.model, str(self.s.embeddings), self.s.embedding_model, str(self.provider.is_demo), EXTRACTION_SCOPE])
 
     def search(self, run_id):
         run = self.require('run', run_id)
@@ -287,17 +427,36 @@ class Service:
             run['query'] = self.provider.query(context)
             query_vector = self.provider.embed([run['query']])[0]
             rejected = set(run['rejected_fragment_ids'])
-            batch, batch_size = [], 0
+            candidates = []
+            query_tokens = tokens(run['query'])
             for fragment in self.store.fragments(pid, run['versions']):
                 if fragment['id'] in rejected:
                     continue
-                if batch and batch_size + len(fragment['text']) > 12000:
+                score = len(query_tokens & tokens(fragment['text']))
+                for key in ('engineering_system','equipment','zone','room'):
+                    if context.get(key):
+                        score += 2 * len(tokens(str(context[key])) & tokens(fragment['text']))
+                vector = fragment.get('embedding')
+                if query_vector and vector and fragment.get('embedding_model')==self.s.embedding_model and len(vector)==len(query_vector):
+                    denominator=math.sqrt(sum(x*x for x in vector)*sum(x*x for x in query_vector))
+                    if denominator:
+                        score += sum(x*y for x,y in zip(vector,query_vector))/denominator
+                candidates.append((score,fragment))
+            candidates.sort(key=lambda pair:pair[0], reverse=True)
+            batch, size = [], 0
+            import os
+            max_count=max(1,int(os.getenv('AGENT_SEARCH_FRAGMENTS','12')))
+            max_chars=max(2200,int(os.getenv('AGENT_SEARCH_CONTEXT_CHARS','12000')))
+            for _,fragment in candidates:
+                if batch and (len(batch)>=max_count or size+len(fragment['text'])>max_chars):
                     self.evaluate_batch(run, context, batch, query_vector)
-                    batch, batch_size = [], 0
-                batch.append(fragment)
-                batch_size += len(fragment['text'])
-            if batch:
-                self.evaluate_batch(run, context, batch, query_vector)
+                    if run['source_count']:
+                        break
+                    batch,size=[],0
+                batch.append(fragment);size+=len(fragment['text'])
+            else:
+                if batch:
+                    self.evaluate_batch(run, context, batch, query_vector)
             # Archive changes during a run invalidate its result for a new search.
             if self.require('project', pid)['index_version'] != run['index_version']:
                 raise ProviderError('Документы изменились во время поиска. Выберите ячейку повторно.')
@@ -372,6 +531,7 @@ class Service:
             run['clarifications_needed'].append(evaluation.clarification)
         for result in validated:
             self.store.put('result', result)
+        run.setdefault('checked_fragment_ids', []).extend(f['id'] for f in batch)
         run['processed_fragments'] += len(batch)
         run['source_count'] += len(validated)
         run['updated_at'] = now()

@@ -106,7 +106,8 @@ def test_project_isolation(setup):
         r=c.request(method,f'{PREFIX}/projects/{p2}'+path,json=body);assert r.status_code==404
 
 
-def test_repeat_search_and_all_sources_paginated(setup):
+def test_repeat_search_and_all_sources_paginated(setup, monkeypatch):
+    monkeypatch.setenv("AGENT_SEARCH_FRAGMENTS", "100")
     c,s,_=setup;pid=project(c);cl=checklist(c,pid);cid=cl['works'][0]['cells'][0]['id'];seed(s,pid,tuple('ГВС температура '+str(n) for n in range(25)))
     run=search(c,pid,cid);assert run['source_count']==25
     path=f"{PREFIX}/projects/{pid}/search-runs/{run['id']}/sources"
@@ -174,7 +175,7 @@ def test_restart_persistence_and_interrupted_job(setup):
 
 
 def pdf_bytes():
-    out=io.BytesIO();pdf=canvas.Canvas(out);pdf.drawString(40,750,'GVS temperature 60 C');pdf.save();return out.getvalue()
+    out=io.BytesIO();pdf=canvas.Canvas(out);pdf.drawString(320,100,'GVS temperature 60 C');pdf.save();return out.getvalue()
 
 
 def test_pdf_upload_processing_and_dedup(setup):
@@ -217,7 +218,7 @@ def test_table_extraction(tmp_path):
     from reportlab.platypus import SimpleDocTemplate, Table
     path=tmp_path/'table.pdf'
     table=Table([['System','Temperature','Tolerance'],['GVS','60 C','2 C']]);table.setStyle([('GRID',(0,0),(-1,-1),1,'black')])
-    SimpleDocTemplate(str(path)).build([table])
+    pdf=canvas.Canvas(str(path));table.wrap(260,200);table.drawOn(pdf,310,100);pdf.save()
     extracted=list(pages(path,use_ocr=False))
     assert any(p['extraction_method']=='table' and 'Tolerance' in p['text'] and '2 C' in p['text'] for p in extracted[0][2])
 
@@ -243,3 +244,44 @@ def test_selection_does_not_move_late_result_to_another_cell(setup):
     assert result1['kind']=='exact_value' and result2['kind']=='sources_only'
     history=c.get(f"{PREFIX}/projects/{pid}/history?cell_id={second['id']}").json()
     assert all(m['cell_id']==second['id'] for m in history)
+
+
+@pytest.mark.parametrize('status', ['failed', 'interrupted'])
+def test_partial_sources_remain_visible(setup, status):
+    c,s,_=setup
+    pid=project(c); cl=checklist(c,pid); cid=cl['works'][0]['cells'][0]['id']
+    seed(s,pid,('ГВС температура 60', 'ГВС температура 65'))
+    run=search(c,pid,cid)
+    run.update(status=status,error='Цитата модели не найдена в исходном фрагменте.')
+    s.store.put('run',run)
+    path=f"{PREFIX}/projects/{pid}/search-runs/{run['id']}/sources"
+    response=c.get(path+'?limit=1')
+    assert response.status_code == 200
+    assert response.json()['total']==2
+    assert response.json()['next_offset']==1
+    assert len(c.get(path+'?offset=1').json()['items'])==1
+
+
+def test_hide_restore_document(setup):
+    c,s,_=setup; pid=project(c); v,_=seed(s,pid)
+    path=f"{PREFIX}/projects/{pid}/document-versions/{v['id']}/visibility"
+    assert c.patch(path,json={'hidden':True}).status_code==200
+    assert s.coverage(pid)[0]==[]
+    assert c.patch(path,json={'hidden':False}).status_code==200
+    assert len(s.coverage(pid)[0])==1
+    other=project(c,'Другой')
+    assert c.patch(path.replace(pid,other),json={'hidden':True}).status_code==404
+
+
+@pytest.mark.parametrize('status', ['completed','failed','interrupted'])
+def test_saved_search_reused_after_value_edit(setup, status):
+    c,s,_=setup; pid=project(c); cl=checklist(c,pid); cid=cl['works'][0]['cells'][0]['id']; seed(s,pid)
+    run=search(c,pid,cid); run=s.require('run',run['id']); run['status']=status; s.store.put('run',run)
+    c.patch(f'{PREFIX}/projects/{pid}/cells/{cid}',json={'value':'60'})
+    path=f'{PREFIX}/projects/{pid}/cells/{cid}/select'
+    result=c.post(path).json()
+    assert result['id']==run['id'] and result['cached'] is True
+    assert len(s.store.list('run',pid))==1
+    fresh=c.post(path+'?refresh=true').json()
+    assert fresh['id']!=run['id']
+    wait(c,f"{PREFIX}/projects/{pid}/search-runs/{fresh['id']}")
